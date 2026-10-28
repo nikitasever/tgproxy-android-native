@@ -89,6 +89,7 @@ import dev.g000sha256.tdl.dto.Proxy
 import dev.g000sha256.tdl.dto.ProxyType
 import dev.g000sha256.tdl.dto.ProxyTypeMtproto
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -1584,6 +1585,8 @@ internal suspend fun runMassScan(
     try {
         verified = fetchJsonCandidates(RESULTS_URL, jsonArrayKey = "proxies")
         raw = fetchJsonCandidates(CANDIDATES_URL, jsonArrayKey = "candidates")
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         onStatus("FAIL: не удалось получить список — ${e::class.simpleName}: ${e.message}")
         return
@@ -1961,12 +1964,29 @@ private fun trustAllHttpsConnection(url: String): HttpsURLConnection {
     return connection
 }
 
+private fun fetchListBody(url: String): String {
+    val connection = trustAllHttpsConnection(url)
+    return try {
+        val status = connection.responseCode
+        if (status !in 200..299) {
+            // Do not include the query string: it contains the access token.
+            throw java.io.IOException("Сервер списков ${connection.url.host}:${connection.url.port}: HTTP $status")
+        }
+        connection.inputStream.bufferedReader().use { it.readText() }
+    } finally {
+        connection.disconnect()
+    }
+}
+
 private suspend fun fetchJsonCandidates(url: String, jsonArrayKey: String): List<Candidate> =
     withContext(Dispatchers.IO) {
-        val connection = trustAllHttpsConnection(url)
-        val body = connection.inputStream.bufferedReader().use { it.readText() }
-        val root = org.json.JSONObject(body)
-        val itemsJson: JSONArray = if (root.has(jsonArrayKey)) root.getJSONArray(jsonArrayKey) else JSONArray(body)
+        val body = fetchListBody(url)
+        val root = org.json.JSONTokener(body).nextValue()
+        val itemsJson = when (root) {
+            is org.json.JSONObject -> root.getJSONArray(jsonArrayKey)
+            is JSONArray -> root
+            else -> throw org.json.JSONException("Ожидался объект или массив списка прокси")
+        }
 
         (0 until itemsJson.length()).map { i ->
             val o = itemsJson.getJSONObject(i)
@@ -2001,8 +2021,7 @@ data class XrayConfig(
 )
 
 private suspend fun fetchXrayConfigs(): List<XrayConfig> = withContext(Dispatchers.IO) {
-    val connection = trustAllHttpsConnection(XRAY_URL)
-    val body = connection.inputStream.bufferedReader().use { it.readText() }
+    val body = fetchListBody(XRAY_URL)
     val root = org.json.JSONObject(body)
     val itemsJson = root.getJSONArray("configs")
     (0 until itemsJson.length()).map { i ->

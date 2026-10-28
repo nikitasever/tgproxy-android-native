@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 private const val SCAN_SERVICE_TAG = "TgProxyScanService"
@@ -65,7 +66,7 @@ object ScanBridge {
     val state: StateFlow<ScanUiState> = _state.asStateFlow()
 
     fun update(transform: (ScanUiState) -> ScanUiState) {
-        _state.value = transform(_state.value)
+        _state.update(transform)
     }
 
     // Seeds the bridge with the persisted last-scan snapshot on a cold start.
@@ -296,8 +297,6 @@ class ScanService : Service() {
                 checked = 0,
                 total = 0,
                 statusLine = "Загружаю список кандидатов...",
-                aliveResults = emptyList(),
-                everScanned = true,
             )
         }
 
@@ -314,6 +313,7 @@ class ScanService : Service() {
 
         scanJob = serviceScope.launch {
             val liveAlive = mutableListOf<AliveHit>()
+            var candidatesLoaded = false
             var finalNotificationPosted = false
             try {
                 runMassScan(
@@ -322,12 +322,24 @@ class ScanService : Service() {
                         ScanBridge.update { it.copy(statusLine = status) }
                     },
                     onProgress = { checkedCount, total ->
+                        // The first progress event is emitted only after both
+                        // lists have loaded and parsed. A failed download must
+                        // leave the previous scan visible and usable.
+                        if (!candidatesLoaded) {
+                            candidatesLoaded = true
+                            ScanBridge.update {
+                                it.copy(aliveResults = emptyList(), everScanned = true)
+                            }
+                        }
                         ScanBridge.update { it.copy(checked = checkedCount, total = total) }
                         postProgressNotificationThrottled(checkedCount, total, ScanBridge.state.value.statusLine)
                     },
                     onAlive = { hit ->
-                        liveAlive.add(hit)
-                        ScanBridge.update { it.copy(aliveResults = liveAlive.toList()) }
+                        // Pool workers report concurrently on Dispatchers.Default.
+                        synchronized(liveAlive) {
+                            liveAlive.add(hit)
+                            ScanBridge.update { it.copy(aliveResults = liveAlive.toList()) }
+                        }
                     },
                     onComplete = { totalChecked ->
                         saveLastScanResults(filesDirPath, totalChecked, liveAlive.toList())
