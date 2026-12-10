@@ -110,11 +110,13 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
 // The server's own endpoints (self-signed cert, same trust-all approach the
-// Python checker already uses server-side for its own requests).
-private const val RESULTS_URL =
-    "https://185.221.196.212:8765/results.json?token=M2Pxr2BUvkbrS-9CSu40D2CFwwgY0rxY"
-private const val CANDIDATES_URL =
-    "https://185.221.196.212:8765/candidates.json?token=M2Pxr2BUvkbrS-9CSu40D2CFwwgY0rxY"
+// Python checker already uses server-side for its own requests). Both active
+// server IPs are tried in order so losing one IP doesn't break list fetches.
+private val SERVER_HOSTS = listOf("45.118.249.247", "45.15.165.55")
+private const val SERVER_PORT = 8765
+private const val SERVER_TOKEN = "M2Pxr2BUvkbrS-9CSu40D2CFwwgY0rxY"
+private const val RESULTS_PATH = "/results.json"
+private const val CANDIDATES_PATH = "/candidates.json"
 
 // Separate, lightweight server-side pipeline (xray_main.py/xray_sources.py on
 // the VPS) that collects public VLESS/VMess/VLESS+Reality configs for
@@ -125,8 +127,7 @@ private const val CANDIDATES_URL =
 // results.json/candidates.json above there's no separate raw-vs-verified
 // split to reconcile client-side. Same host/port/token-auth pattern as the
 // existing endpoints (served by the same results_server.py process).
-private const val XRAY_URL =
-    "https://185.221.196.212:8765/xray.json?token=M2Pxr2BUvkbrS-9CSu40D2CFwwgY0rxY"
+private const val XRAY_PATH = "/xray.json"
 
 // Proxies masquerading (via FakeTLS) as one of these can't be blocked wholesale by an
 // ISP without breaking huge amounts of legitimate traffic, so they survive targeted DPI
@@ -1583,8 +1584,8 @@ internal suspend fun runMassScan(
     val verified: List<Candidate>
     val raw: List<Candidate>
     try {
-        verified = fetchJsonCandidates(RESULTS_URL, jsonArrayKey = "proxies")
-        raw = fetchJsonCandidates(CANDIDATES_URL, jsonArrayKey = "candidates")
+        verified = fetchJsonCandidates(RESULTS_PATH, jsonArrayKey = "proxies")
+        raw = fetchJsonCandidates(CANDIDATES_PATH, jsonArrayKey = "candidates")
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -1964,23 +1965,32 @@ private fun trustAllHttpsConnection(url: String): HttpsURLConnection {
     return connection
 }
 
-private fun fetchListBody(url: String): String {
-    val connection = trustAllHttpsConnection(url)
-    return try {
-        val status = connection.responseCode
-        if (status !in 200..299) {
-            // Do not include the query string: it contains the access token.
-            throw java.io.IOException("Сервер списков ${connection.url.host}:${connection.url.port}: HTTP $status")
+private fun fetchListBody(path: String): String {
+    var lastError: Exception? = null
+    for (host in SERVER_HOSTS) {
+        val url = "https://$host:$SERVER_PORT$path?token=$SERVER_TOKEN"
+        val connection = trustAllHttpsConnection(url)
+        try {
+            val status = connection.responseCode
+            if (status !in 200..299) {
+                // Do not include the query string: it contains the access token.
+                throw java.io.IOException("Сервер списков ${connection.url.host}:${connection.url.port}: HTTP $status")
+            }
+            return connection.inputStream.bufferedReader().use { it.readText() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            lastError = e
+        } finally {
+            connection.disconnect()
         }
-        connection.inputStream.bufferedReader().use { it.readText() }
-    } finally {
-        connection.disconnect()
     }
+    throw lastError ?: java.io.IOException("Серверы списков недоступны")
 }
 
-private suspend fun fetchJsonCandidates(url: String, jsonArrayKey: String): List<Candidate> =
+private suspend fun fetchJsonCandidates(path: String, jsonArrayKey: String): List<Candidate> =
     withContext(Dispatchers.IO) {
-        val body = fetchListBody(url)
+        val body = fetchListBody(path)
         val root = org.json.JSONTokener(body).nextValue()
         val itemsJson = when (root) {
             is org.json.JSONObject -> root.getJSONArray(jsonArrayKey)
@@ -2021,7 +2031,7 @@ data class XrayConfig(
 )
 
 private suspend fun fetchXrayConfigs(): List<XrayConfig> = withContext(Dispatchers.IO) {
-    val body = fetchListBody(XRAY_URL)
+    val body = fetchListBody(XRAY_PATH)
     val root = org.json.JSONObject(body)
     val itemsJson = root.getJSONArray("configs")
     (0 until itemsJson.length()).map { i ->
