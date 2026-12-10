@@ -1359,12 +1359,15 @@ private sealed class XrayFetchState {
 @Composable
 private fun XrayScreen() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf<XrayFetchState>(XrayFetchState.Loading) }
 
     suspend fun load() {
         state = XrayFetchState.Loading
         state = try {
             XrayFetchState.Loaded(fetchXrayConfigs())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             XrayFetchState.Error("${e::class.simpleName}: ${e.message}")
         }
@@ -1404,7 +1407,6 @@ private fun XrayScreen() {
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                         )
-                        val scope = remember { CoroutineScope(Dispatchers.Main) }
                         Button(
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = TgAccent, contentColor = Color.White),
@@ -1417,8 +1419,6 @@ private fun XrayScreen() {
             }
             is XrayFetchState.Loaded -> {
                 val realityCount = s.configs.count { it.reality }
-                val scope = rememberCoroutineScope()
-                var isRefreshing by remember { mutableStateOf(false) }
 
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
@@ -1432,26 +1432,11 @@ private fun XrayScreen() {
                         modifier = Modifier.weight(1f),
                     )
                     Button(
-                        onClick = {
-                            scope.launch {
-                                isRefreshing = true
-                                load()
-                                isRefreshing = false
-                            }
-                        },
-                        enabled = !isRefreshing,
+                        onClick = { scope.launch { load() } },
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = TgSurfaceVariant, contentColor = TgAccent),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        if (isRefreshing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(12.dp),
-                                color = TgAccent,
-                                strokeWidth = 2.dp,
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                        }
                         Text("Обновить", fontSize = 12.sp)
                     }
                 }
